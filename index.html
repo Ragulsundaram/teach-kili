@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Teach Kili</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Strokes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-180.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Devanagari&family=Noto+Sans+Malayalam&family=Noto+Sans+Tamil&family=Noto+Sans+Telugu&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#f6f3ee;--card:#fff;--ink:#1b2a49;--mut:#6b7280;--acc:#2f5d62;--ok:#2e8b57;--bad:#c0392b;--line:#e2ddd3}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:17px/1.3 -apple-system,system-ui,sans-serif;overscroll-behavior:none;-webkit-user-select:none;user-select:none}
+#app{height:100%;display:flex;flex-direction:column;padding:max(12px,env(safe-area-inset-top)) max(16px,env(safe-area-inset-right)) max(12px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left))}
+header{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+header h1{font-size:22px;margin:0;flex:1;min-width:120px}
+button{font:inherit;font-weight:600;min-height:56px;min-width:56px;padding:0 22px;border-radius:14px;border:2px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer}
+button:active{transform:scale(.97)}
+button.pri{background:var(--acc);border-color:var(--acc);color:#fff}
+button.ok{background:var(--ok);border-color:var(--ok);color:#fff}
+button.sel{border-color:var(--acc);background:#e3eeee}
+button:disabled{opacity:.4}
+.tabs{display:flex;gap:8px;flex-wrap:wrap}
+#grid{flex:1;overflow:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(104px,1fr));gap:10px;align-content:start;padding-bottom:8px}
+.cell{display:flex;flex-direction:column;align-items:center;justify-content:center;height:112px;padding:6px;border-radius:16px}
+.cell .g{font-size:42px;line-height:1.5}
+.cell .s{font-size:14px;color:var(--mut)}
+.cell.done{border-color:var(--ok)} .cell.done .s{color:var(--ok);font-weight:700}
+#stage{flex:1;min-height:0;display:flex}
+#board{flex:1;min-width:0;min-height:0;width:100%;height:100%;background:var(--card);border-radius:18px;border:2px solid var(--line);touch-action:none}
+.bar{display:flex;gap:10px;margin-top:10px;flex-wrap:wrap;align-items:center}
+.bar .sp{flex:1}
+#msg{margin:0 0 8px;font-size:18px}
+#msg.bad{color:var(--bad);font-weight:600}
+.pill{font-weight:700;background:#e3eeee;color:var(--acc);padding:10px 16px;border-radius:99px}
+.hide{display:none!important}
+</style>
+</head>
+<body>
+<div id="app">
+  <header id="hd"></header>
+  <div id="home" style="display:flex;flex-direction:column;flex:1;min-height:0">
+    <div id="grid"></div>
+  </div>
+  <div id="work" class="hide" style="flex:1;min-height:0;flex-direction:column">
+    <p id="msg"></p>
+    <div id="stage"><svg id="board" viewBox="0 0 780 560" preserveAspectRatio="xMidYMid meet"></svg></div>
+    <div class="bar" id="bar"></div>
+  </div>
+  <input type="file" id="file" accept="application/json,.json" class="hide">
+</div>
+<script type="module">
+import { LANGS } from './letters.js';
+import { checkTakes, average, toPath } from './stroke-math.js';
+
+const W = 780, H = 560, NS = 'http://www.w3.org/2000/svg';
+const COLS = ['#e07a5f', '#3d8f5f', '#8e6bbf'], INK = '#1b2a49';
+const KEY = 'stroke-recorder-v1';
+const $ = id => document.getElementById(id);
+const esc = s => s.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+
+let S = { lang: 'ta', takes: {}, draft: {}, approved: {} };
+try { Object.assign(S, JSON.parse(localStorage.getItem(KEY) || '{}')); } catch (e) {}
+const save = () => { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} };
+const q = new URLSearchParams(location.search).get('lang');
+if (q && LANGS[q]) S.lang = q;
+
+let view = 'home', letter = null, penSeen = false, activeId = null, live = null, anim = 0, result = null;
+const K = () => S.lang + '|' + letter;
+const L = () => LANGS[S.lang];
+const takes = () => S.takes[K()] || (S.takes[K()] = []);
+const draft = () => S.draft[K()] || (S.draft[K()] = []);
+const r1 = n => Math.round(n * 10) / 10;
+
+/* ---------- drawing helpers ---------- */
+const poly = pts => 'M' + pts.map(p => p.join(' ')).join(' L') + (pts.length === 1 ? ' L' + pts[0].join(' ') : '');
+function strokeSvg(pts, color, o = {}) {
+  const w = o.w || 9, op = o.op ?? 1;
+  let s = `<path d="${poly(pts)}" fill="none" stroke="${color}" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round" opacity="${op}"/>`;
+  if (o.marks) {
+    const a = pts[0], e = pts[pts.length - 1];
+    s += `<circle cx="${a[0]}" cy="${a[1]}" r="9" fill="#fff" stroke="${color}" stroke-width="4"/>`;
+    if (o.num) s += `<text x="${a[0] - 16}" y="${a[1] - 14}" font-size="26" font-weight="700" fill="${color}" text-anchor="end" font-family="-apple-system,sans-serif">${o.num}</text>`;
+    let b = null;
+    for (let i = pts.length - 2; i >= 0; i--) if (Math.hypot(e[0] - pts[i][0], e[1] - pts[i][1]) > 14) { b = pts[i]; break; }
+    if (b) {
+      const ang = Math.atan2(e[1] - b[1], e[0] - b[0]) * 180 / Math.PI;
+      s += `<polygon points="0,-12 22,0 0,12" fill="${color}" transform="translate(${e[0]} ${e[1]}) rotate(${ang})"/>`;
+    }
+  }
+  return s;
+}
+// fit the glyph's real ink box (canvas metrics) to ~80% of the board, centred
+const cv = document.createElement('canvas').getContext('2d');
+function ghost() {
+  const f = L().font; cv.font = `100px '${f}', sans-serif`;
+  const m = cv.measureText(letter);
+  const l = m.actualBoundingBoxLeft, r = m.actualBoundingBoxRight, a = m.actualBoundingBoxAscent, d = m.actualBoundingBoxDescent;
+  const sc = Math.min(.8 * H / (a + d), .8 * W / (l + r), 7);
+  const x = W / 2 - (r - l) / 2 * sc, y = H / 2 + (a - d) / 2 * sc;
+  return `<text x="${x}" y="${y}" font-family="'${f}',sans-serif" font-size="${100 * sc}" fill="#000" opacity=".1" pointer-events="none">${esc(letter)}</text>`;
+}
+const setBoard = html => { $('board').innerHTML = html; };
+
+/* ---------- views ---------- */
+const btn = (id, label, cls = '', dis = false) => `<button id="${id}" class="${cls}"${dis ? ' disabled' : ''}>${label}</button>`;
+const on = (id, fn) => { const e = $(id); if (e) e.onclick = fn; };
+
+function status(l) {
+  if (S.approved[S.lang + '|' + l]) return ['✓ approved', 'done'];
+  return [((S.takes[S.lang + '|' + l] || []).length) + '/3', ''];
+}
+function show(v) {
+  view = v; anim++;
+  $('home').classList.toggle('hide', v !== 'home');
+  $('work').classList.toggle('hide', v === 'home');
+  $('work').style.display = v === 'home' ? 'none' : 'flex';
+}
+
+function home() {
+  show('home');
+  const nAp = L().letters.filter(l => S.approved[S.lang + '|' + l]).length;
+  $('hd').innerHTML = `<h1>Teach Kili</h1><div class="tabs">${Object.entries(LANGS).map(([k, v]) =>
+    `<button data-l="${k}" class="${k === S.lang ? 'sel' : ''}">${v.name}</button>`).join('')}</div>
+    <span class="pill">${nAp} / ${L().letters.length} approved</span>${btn('exp', 'Export', 'pri', !nAp)}${btn('imp', 'Import')}`;
+  $('grid').innerHTML = L().letters.map(l => { const [t, c] = status(l);
+    return `<button class="cell ${c}" data-c="${esc(l)}"><span class="g" style="font-family:'${L().font}',sans-serif">${esc(l)}</span><span class="s">${t}</span></button>`; }).join('');
+  $('hd').querySelectorAll('[data-l]').forEach(b => b.onclick = () => { S.lang = b.dataset.l; save(); history.replaceState(null, '', '?lang=' + S.lang); home(); });
+  $('grid').querySelectorAll('[data-c]').forEach(b => b.onclick = () => open(b.dataset.c));
+  on('exp', exportJson); on('imp', () => $('file').click());
+}
+
+async function open(l) {
+  letter = l;
+  try { await document.fonts.load(`100px '${L().font}'`, l); } catch (_) {}
+  if (S.approved[K()]) return showApproved();
+  if (takes().length >= 3) return finish();
+  record();
+}
+
+function head(title) {
+  $('hd').innerHTML = `${btn('back', '‹ Letters')}<h1 style="font-family:'${L().font}',sans-serif;font-size:30px">${esc(letter)} <span style="font:600 18px -apple-system,sans-serif;color:var(--mut)">${title}</span></h1>`;
+  on('back', home);
+}
+
+function record() {
+  show('record'); result = null;
+  const n = takes().length + 1;
+  head(`Take ${n} of 3`);
+  $('msg').className = ''; $('msg').textContent = 'Trace the letter in the correct order and direction. Lift the pencil between strokes.';
+  $('bar').innerHTML = btn('undo', 'Undo stroke') + btn('clr', 'Clear take') + '<span class="sp"></span>' + btn('done', 'Take done', 'pri');
+  on('undo', () => { draft().pop(); save(); paint(); });
+  on('clr', () => { S.draft[K()] = []; save(); paint(); });
+  on('done', () => {
+    if (!draft().length) return;
+    takes().push(draft()); S.draft[K()] = []; save();
+    takes().length >= 3 ? finish() : record();
+  });
+  paint();
+}
+
+function paint() {
+  let h = ghost();
+  takes().forEach((t, i) => t.forEach(s => { h += strokeSvg(s, COLS[i % 3], { w: 7, op: .3 }); }));
+  draft().forEach((s, i) => { h += strokeSvg(s, INK, { marks: true, num: i + 1 }); });
+  h += '<g id="liveg"></g>';
+  setBoard(h);
+  if ($('done')) $('done').disabled = !draft().length;
+  if ($('undo')) $('undo').disabled = !draft().length;
+}
+
+function finish() {
+  const tk = takes(), chk = checkTakes(tk);
+  if (chk.ok) { result = average(tk); return showResult(false); }
+  show('check'); head('Takes disagree');
+  const bad = new Set(chk.problems.map(p => p.take));
+  const why = { count: 'a different number of strokes', direction: 'drawn in the opposite direction', shape: 'a different shape' };
+  $('msg').className = 'bad';
+  $('msg').textContent = chk.problems.map(p => `Take ${p.take + 1}${p.stroke == null ? '' : ', stroke ' + (p.stroke + 1)}: ${why[p.reason]}.`).join('  ');
+  let h = ghost();
+  tk.forEach((t, i) => t.forEach((s, si) => {
+    const flagged = chk.problems.some(p => p.take === i && (p.stroke === si || p.stroke == null));
+    h += strokeSvg(s, flagged ? '#c0392b' : COLS[i % 3], { w: flagged ? 10 : 6, op: flagged ? 1 : .45, marks: true, num: si + 1 });
+  }));
+  setBoard(h);
+  if (bad.size > 1) bad.add(0);
+  $('bar').innerHTML = [...bad].sort().map(t => btn('rd' + t, `Redo take ${t + 1}`, 'pri')).join('') + '<span class="sp"></span>' + btn('all', 'Redo all');
+  [...bad].forEach(t => on('rd' + t, () => { tk.splice(t, 1); save(); record(); }));
+  on('all', redoAll);
+}
+
+function redoAll() { delete S.takes[K()]; delete S.draft[K()]; delete S.approved[K()]; save(); record(); }
+
+function showResult(approved) {
+  show('result'); head(approved ? 'Approved' : 'Average of 3 takes');
+  $('msg').className = ''; $('msg').textContent = approved ? 'This letter is approved.' : 'Watch the motion. If it looks right, approve it.';
+  $('bar').innerHTML = btn('all', 'Redo all') + '<span class="sp"></span>' + (approved ? '' : btn('ok', 'Approve', 'ok'));
+  on('all', redoAll);
+  on('ok', () => {
+    S.approved[K()] = { strokes: result.map(toPath), takes: takes().map(t => t.map(s => s.map(p => [r1(p[0]), r1(p[1])]))) };
+    save();
+    const ls = L().letters, nxt = ls.slice(ls.indexOf(letter) + 1).find(l => !S.approved[S.lang + '|' + l]);
+    nxt ? open(nxt) : home();
+  });
+  playAnim(approved ? S.approved[K()].strokes : result.map(toPath));
+}
+function showApproved() { result = null; showResult(true); }
+
+/* animation: dot travels along each stroke in order, like a hint */
+function playAnim(paths) {
+  const id = ++anim, svg = $('board');
+  svg.innerHTML = ghost() + '<g id="ag"></g><circle id="dot" r="14" fill="#e07a5f" opacity="0"/>';
+  const g = $('ag'), els = paths.map((d, i) => {
+    const p = document.createElementNS(NS, 'path');
+    p.setAttribute('d', d); p.setAttribute('fill', 'none'); p.setAttribute('stroke', INK); p.setAttribute('stroke-width', 11);
+    p.setAttribute('stroke-linecap', 'round'); p.setAttribute('stroke-linejoin', 'round'); p.setAttribute('pathLength', 1);
+    p.style.opacity = 0; g.appendChild(p); return p;
+  });
+  const lens = els.map(p => p.getTotalLength()), dot = $('dot');
+  const DUR = 1400, GAP = 350, t0 = performance.now();
+  const total = paths.length * (DUR + GAP) + 1500;
+  (function tick(now) {
+    if (id !== anim) return;
+    const t = (now - t0) % total;
+    els.forEach((p, i) => {
+      const lt = t - i * (DUR + GAP), u = Math.min(1, Math.max(0, lt / DUR));
+      p.style.opacity = lt >= 0 ? 1 : 0;
+      p.setAttribute('stroke-dasharray', `${u} 2`);
+      if (lt >= 0 && lt <= DUR + GAP) {
+        const pt = p.getPointAtLength(lens[i] * u);
+        dot.setAttribute('cx', pt.x); dot.setAttribute('cy', pt.y); dot.style.opacity = 1;
+      } else if (lt < 0 || lt > DUR + GAP) { if (i === els.length - 1 || lt < 0 && i === 0) dot.style.opacity = 0; }
+    });
+    requestAnimationFrame(tick);
+  })(performance.now());
+}
+
+/* ---------- input ---------- */
+const board = $('board');
+const pt = e => { const m = board.getScreenCTM().inverse(); const p = new DOMPoint(e.clientX, e.clientY).matrixTransform(m); return [r1(p.x), r1(p.y)]; };
+board.addEventListener('pointerdown', e => {
+  if (e.pointerType === 'pen') penSeen = true;
+  if (view !== 'record' || (penSeen && e.pointerType !== 'pen') || activeId !== null) return;
+  e.preventDefault(); activeId = e.pointerId;
+  try { board.setPointerCapture(e.pointerId); } catch (_) {}
+  live = [pt(e)]; drawLive();
+});
+board.addEventListener('pointermove', e => {
+  if (e.pointerId !== activeId || !live) return;
+  e.preventDefault();
+  for (const ev of (e.getCoalescedEvents?.().length ? e.getCoalescedEvents() : [e])) {
+    const p = pt(ev), l = live[live.length - 1];
+    if (Math.hypot(p[0] - l[0], p[1] - l[1]) >= 1.5) live.push(p);
+  }
+  drawLive();
+});
+const end = e => {
+  if (e.pointerId !== activeId) return;
+  activeId = null;
+  if (live) { draft().push(live); save(); }
+  live = null; paint();
+};
+board.addEventListener('pointerup', end);
+board.addEventListener('pointercancel', end);
+board.addEventListener('contextmenu', e => e.preventDefault());
+function drawLive() { const g = $('liveg'); if (g && live) g.innerHTML = strokeSvg(live, INK, { marks: true, num: draft().length + 1 }); }
+
+/* ---------- export / import ---------- */
+async function exportJson() {
+  const letters = L().letters.filter(l => S.approved[S.lang + '|' + l]).map(l => {
+    const a = S.approved[S.lang + '|' + l];
+    return { letter: l, board: [W, H], font: L().font, strokes: a.strokes, takes: a.takes };
+  });
+  const day = new Date().toISOString();
+  const json = JSON.stringify({ lang: S.lang, exported: day, letters }, null, 1);
+  const name = `strokes-${S.lang}-${day.slice(0, 10)}.json`;
+  const f = new File([json], name, { type: 'application/json' });
+  if (navigator.canShare && navigator.canShare({ files: [f] })) {
+    try { await navigator.share({ files: [f] }); return; } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(f); a.download = name; document.body.appendChild(a); a.click(); a.remove();
+}
+$('file').onchange = async e => {
+  const f = e.target.files[0]; e.target.value = '';
+  if (!f) return;
+  try {
+    const d = JSON.parse(await f.text());
+    if (!LANGS[d.lang]) throw 0;
+    for (const x of d.letters) {
+      const k = d.lang + '|' + x.letter;
+      S.approved[k] = { strokes: x.strokes, takes: x.takes }; S.takes[k] = x.takes;
+    }
+    S.lang = d.lang; save(); home();
+  } catch (_) { alert('Could not read that file.'); }
+};
+
+window.__S = () => S; // test hook
+home();
+</script>
+</body>
+</html>
