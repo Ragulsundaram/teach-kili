@@ -58,24 +58,23 @@ button:disabled{opacity:.4}
 </div>
 <script type="module">
 import { LANGS } from './letters.js';
-import { checkTakes, average, toPath } from './stroke-math.js';
+import { resample, toPath } from './stroke-math.js';
 
 const W = 780, H = 560, NS = 'http://www.w3.org/2000/svg';
-const COLS = ['#e07a5f', '#3d8f5f', '#8e6bbf'], INK = '#1b2a49';
+const INK = '#1b2a49';
 const KEY = 'stroke-recorder-v1';
 const $ = id => document.getElementById(id);
 const esc = s => s.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
 
-let S = { lang: 'ta', takes: {}, draft: {}, approved: {} };
+let S = { lang: 'ta', draft: {}, approved: {} };
 try { Object.assign(S, JSON.parse(localStorage.getItem(KEY) || '{}')); } catch (e) {}
 const save = () => { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} };
 const q = new URLSearchParams(location.search).get('lang');
 if (q && LANGS[q]) S.lang = q;
 
-let view = 'home', letter = null, penSeen = false, activeId = null, live = null, anim = 0, result = null;
+let view = 'home', letter = null, penSeen = false, activeId = null, live = null, anim = 0;
 const K = () => S.lang + '|' + letter;
 const L = () => LANGS[S.lang];
-const takes = () => S.takes[K()] || (S.takes[K()] = []);
 const draft = () => S.draft[K()] || (S.draft[K()] = []);
 const r1 = n => Math.round(n * 10) / 10;
 
@@ -99,14 +98,15 @@ function strokeSvg(pts, color, o = {}) {
 }
 // fit the glyph's real ink box (canvas metrics) to ~80% of the board, centred
 const cv = document.createElement('canvas').getContext('2d');
-function ghost() {
+function guide() {
   const f = L().font; cv.font = `100px '${f}', sans-serif`;
   const m = cv.measureText(letter);
   const l = m.actualBoundingBoxLeft, r = m.actualBoundingBoxRight, a = m.actualBoundingBoxAscent, d = m.actualBoundingBoxDescent;
   const sc = Math.min(.8 * H / (a + d), .8 * W / (l + r), 7);
-  const x = W / 2 - (r - l) / 2 * sc, y = H / 2 + (a - d) / 2 * sc;
-  return `<text x="${x}" y="${y}" font-family="'${f}',sans-serif" font-size="${100 * sc}" fill="#000" opacity=".1" pointer-events="none">${esc(letter)}</text>`;
+  return { x: W / 2 - (r - l) / 2 * sc, y: H / 2 + (a - d) / 2 * sc, size: 100 * sc, font: f };
 }
+// the importer redraws the glyph from these exact attributes
+const ghost = () => { const g = guide(); return `<text x="${g.x}" y="${g.y}" font-family="'${g.font}',sans-serif" font-size="${g.size}" fill="#000" opacity=".1" pointer-events="none">${esc(letter)}</text>`; };
 const setBoard = html => { $('board').innerHTML = html; };
 
 /* ---------- views ---------- */
@@ -115,7 +115,7 @@ const on = (id, fn) => { const e = $(id); if (e) e.onclick = fn; };
 
 function status(l) {
   if (S.approved[S.lang + '|' + l]) return ['✓ approved', 'done'];
-  return [((S.takes[S.lang + '|' + l] || []).length) + '/3', ''];
+  return ['not done', ''];
 }
 function show(v) {
   view = v; anim++;
@@ -141,7 +141,6 @@ async function open(l) {
   letter = l;
   try { await document.fonts.load(`100px '${L().font}'`, l); } catch (_) {}
   if (S.approved[K()]) return showApproved();
-  if (takes().length >= 3) return finish();
   record();
 }
 
@@ -151,24 +150,18 @@ function head(title) {
 }
 
 function record() {
-  show('record'); result = null;
-  const n = takes().length + 1;
-  head(`Take ${n} of 3`);
-  $('msg').className = ''; $('msg').textContent = 'Trace the letter in the correct order and direction. Lift the pencil between strokes.';
-  $('bar').innerHTML = btn('undo', 'Undo stroke') + btn('clr', 'Clear take') + '<span class="sp"></span>' + btn('done', 'Take done', 'pri');
+  show('record');
+  head('Trace it');
+  $('msg').className = ''; $('msg').textContent = 'Trace the letter once in the correct order and direction. Lift the pencil between strokes. Precision does not matter.';
+  $('bar').innerHTML = btn('undo', 'Undo stroke') + btn('clr', 'Clear') + '<span class="sp"></span>' + btn('done', 'Take done', 'pri');
   on('undo', () => { draft().pop(); save(); paint(); });
   on('clr', () => { S.draft[K()] = []; save(); paint(); });
-  on('done', () => {
-    if (!draft().length) return;
-    takes().push(draft()); S.draft[K()] = []; save();
-    takes().length >= 3 ? finish() : record();
-  });
+  on('done', () => { if (draft().length) review(); });
   paint();
 }
 
 function paint() {
   let h = ghost();
-  takes().forEach((t, i) => t.forEach(s => { h += strokeSvg(s, COLS[i % 3], { w: 7, op: .3 }); }));
   draft().forEach((s, i) => { h += strokeSvg(s, INK, { marks: true, num: i + 1 }); });
   h += '<g id="liveg"></g>';
   setBoard(h);
@@ -176,42 +169,29 @@ function paint() {
   if ($('undo')) $('undo').disabled = !draft().length;
 }
 
-function finish() {
-  const tk = takes(), chk = checkTakes(tk);
-  if (chk.ok) { result = average(tk); return showResult(false); }
-  show('check'); head('Takes disagree');
-  const bad = new Set(chk.problems.map(p => p.take));
-  const why = { count: 'a different number of strokes', direction: 'drawn in the opposite direction', shape: 'a different shape' };
-  $('msg').className = 'bad';
-  $('msg').textContent = chk.problems.map(p => `Take ${p.take + 1}${p.stroke == null ? '' : ', stroke ' + (p.stroke + 1)}: ${why[p.reason]}.`).join('  ');
-  let h = ghost();
-  tk.forEach((t, i) => t.forEach((s, si) => {
-    const flagged = chk.problems.some(p => p.take === i && (p.stroke === si || p.stroke == null));
-    h += strokeSvg(s, flagged ? '#c0392b' : COLS[i % 3], { w: flagged ? 10 : 6, op: flagged ? 1 : .45, marks: true, num: si + 1 });
-  }));
-  setBoard(h);
-  if (bad.size > 1) bad.add(0);
-  $('bar').innerHTML = [...bad].sort().map(t => btn('rd' + t, `Redo take ${t + 1}`, 'pri')).join('') + '<span class="sp"></span>' + btn('all', 'Redo all');
-  [...bad].forEach(t => on('rd' + t, () => { tk.splice(t, 1); save(); record(); }));
-  on('all', redoAll);
-}
+function redo() { delete S.draft[K()]; delete S.approved[K()]; save(); record(); }
 
-function redoAll() { delete S.takes[K()]; delete S.draft[K()]; delete S.approved[K()]; save(); record(); }
-
-function showResult(approved) {
-  show('result'); head(approved ? 'Approved' : 'Average of 3 takes');
-  $('msg').className = ''; $('msg').textContent = approved ? 'This letter is approved.' : 'Watch the motion. If it looks right, approve it.';
-  $('bar').innerHTML = btn('all', 'Redo all') + '<span class="sp"></span>' + (approved ? '' : btn('ok', 'Approve', 'ok'));
-  on('all', redoAll);
+function review() {
+  show('result'); head('Check the motion');
+  const take = draft().map(s => s.map(p => p.slice()));
+  $('msg').className = ''; $('msg').textContent = 'Watch the dot. If order and direction look right, approve it.';
+  $('bar').innerHTML = btn('all', 'Redo') + '<span class="sp"></span>' + btn('ok', 'Approve', 'ok');
+  on('all', redo);
   on('ok', () => {
-    S.approved[K()] = { strokes: result.map(toPath), takes: takes().map(t => t.map(s => s.map(p => [r1(p[0]), r1(p[1])]))) };
-    save();
+    S.approved[K()] = { strokes: take.map(s => toPath(resample(s))), takes: [take], guide: guide() };
+    delete S.draft[K()]; save();
     const ls = L().letters, nxt = ls.slice(ls.indexOf(letter) + 1).find(l => !S.approved[S.lang + '|' + l]);
     nxt ? open(nxt) : home();
   });
-  playAnim(approved ? S.approved[K()].strokes : result.map(toPath));
+  playAnim(take.map(s => poly(resample(s))));
 }
-function showApproved() { result = null; showResult(true); }
+function showApproved() {
+  show('result'); head('Approved');
+  $('msg').className = ''; $('msg').textContent = 'This letter is approved.';
+  $('bar').innerHTML = btn('all', 'Redo');
+  on('all', redo);
+  playAnim(S.approved[K()].strokes);
+}
 
 /* animation: dot travels along each stroke in order, like a hint */
 function playAnim(paths) {
@@ -276,7 +256,7 @@ function drawLive() { const g = $('liveg'); if (g && live) g.innerHTML = strokeS
 async function exportJson() {
   const letters = L().letters.filter(l => S.approved[S.lang + '|' + l]).map(l => {
     const a = S.approved[S.lang + '|' + l];
-    return { letter: l, board: [W, H], font: L().font, strokes: a.strokes, takes: a.takes };
+    return { letter: l, board: [W, H], font: L().font, guide: a.guide, strokes: a.strokes, takes: a.takes.slice(0, 1) };
   });
   const day = new Date().toISOString();
   const json = JSON.stringify({ lang: S.lang, exported: day, letters }, null, 1);
@@ -296,7 +276,7 @@ $('file').onchange = async e => {
     if (!LANGS[d.lang]) throw 0;
     for (const x of d.letters) {
       const k = d.lang + '|' + x.letter;
-      S.approved[k] = { strokes: x.strokes, takes: x.takes }; S.takes[k] = x.takes;
+      S.approved[k] = { strokes: x.strokes, takes: x.takes, guide: x.guide };
     }
     S.lang = d.lang; save(); home();
   } catch (_) { alert('Could not read that file.'); }
